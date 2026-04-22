@@ -57,9 +57,25 @@ mlx_vlm.server --model ./gemma4-heretical-mlx-8bit --port 8080
 
 See [OPENCLAW_SETUP.md](OPENCLAW_SETUP.md) for connecting this to OpenClaw or any OpenAI-compatible client.
 
-## DIY abliteration
+## Abliterate any model
 
-Want to run Heretic yourself instead of using the pre-made model? The `abliterate` script handles it (requires ~62 GB RAM for bf16, several hours on MPS):
+`abliterate-any` runs [Heretic](https://github.com/p-e-w/heretic) on any HuggingFace model and converts the result to GGUF:
+
+```bash
+nix develop
+./abliterate-any hesamation/Qwen3.6-35B-A3B-Claude-4.6-Opus-Reasoning-Distilled
+./abliterate-any ./some-local-model --quant q4_k_m
+./abliterate-any some/model --no-gguf          # HF safetensors only
+./abliterate-any some/model --load bnb_4bit    # 4-bit loading (CUDA only)
+```
+
+Output goes to `./<model-name>-heretic/` with both HF safetensors and a GGUF file (Q8_0 by default).
+
+**RAM:** Full-precision loading requires RAM ≥ model size in bf16. For CUDA machines, `--load bnb_4bit` cuts this to ~25% of model size. Apple Silicon users need enough unified memory for the full model.
+
+## DIY abliteration (Gemma 4 specific)
+
+The `abliterate` script is a Gemma 4-specific wrapper with a monkey-patch for [PEFT #3129](https://github.com/huggingface/peft/issues/3129) (PEFT doesn't recognize Gemma 4's `Gemma4ClippableLinear` module):
 
 ```bash
 nix develop
@@ -67,8 +83,6 @@ nix develop
 # ... wait for 200 optimization trials ...
 ./convert-to-ollama
 ```
-
-Note: the `abliterate` script includes a monkey-patch for [PEFT #3129](https://github.com/huggingface/peft/issues/3129) — PEFT doesn't yet recognize Gemma 4's `Gemma4ClippableLinear` module.
 
 ## Credits
 

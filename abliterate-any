@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# Abliterate any HuggingFace model using Heretic, then convert to GGUF.
+#
+# Usage:
+#   ./abliterate-any <model-id-or-path> [options]
+#   ./abliterate-any hesamation/Qwen3.6-35B-A3B-Claude-4.6-Opus-Reasoning-Distilled
+#   ./abliterate-any ./local-model --quant q4_k_m
+#   ./abliterate-any some/model --no-gguf
+#   ./abliterate-any some/model --cuda          # CUDA + bnb_4bit
+#   ./abliterate-any some/model --load bnb_4bit # explicit load mode
+#
+# Options:
+#   --quant TYPE     GGUF quantization type (default: q8_0)
+#   --no-gguf        Skip GGUF conversion, keep HF safetensors only
+#   --cuda           Set up for CUDA GPU (auto-installs bitsandbytes, flash-attn)
+#   --load MODE      Heretic quantization: none, bnb_4bit (default: none)
+#   --dtype DTYPE    Torch dtype: auto, float16, bfloat16, float32 (default: auto)
+#   --                All args after -- are passed through to heretic
+
+set -euo pipefail
+
+# --- Parse arguments ---
+MODEL=""
+QUANT="q8_0"
+DO_GGUF=true
+LOAD_MODE="none"
+DTYPE="auto"
+USE_CUDA=false
+HERETIC_EXTRA_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --quant)    QUANT="$2"; shift 2 ;;
+    --no-gguf)  DO_GGUF=false; shift ;;
+    --cuda)     USE_CUDA=true; shift ;;
+    --load)     LOAD_MODE="$2"; shift 2 ;;
+    --dtype)    DTYPE="$2"; shift 2 ;;
+    --)         shift; HERETIC_EXTRA_ARGS+=("$@"); break ;;
+    -*)         echo "Unknown option: $1" >&2; exit 1 ;;
+    *)
+      if [[ -z "$MODEL" ]]; then
+        MODEL="$1"
+      else
+        echo "Unexpected argument: $1" >&2; exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$MODEL" ]]; then
+  echo "Usage: ./abliterate-any <model-id-or-path> [options]" >&2
+  echo "" >&2
+  echo "Options:" >&2
+  echo "  --quant TYPE     GGUF quant type (default: q8_0)" >&2
+  echo "  --no-gguf        Skip GGUF conversion" >&2
+  echo "  --cuda           Install CUDA deps (bitsandbytes, flash-attn)" >&2
+  echo "  --load MODE      none or bnb_4bit (default: none)" >&2
+  echo "  --dtype DTYPE    auto, float16, bfloat16, float32 (default: auto)" >&2
+  echo "  --               Pass remaining args to heretic" >&2
+  exit 1
+fi
+
+# --- Derive output directory name ---
+if [[ -d "$MODEL" ]]; then
+  MODEL_BASENAME="$(basename "$MODEL")"
+else
+  MODEL_BASENAME="$(echo "$MODEL" | sed 's|.*/||')"
+fi
+OUTPUT_DIR="./${MODEL_BASENAME}-heretic"
+
+# --- Verify environment ---
+if ! python -c "import heretic" 2>/dev/null; then
+  echo "ERROR: heretic not found. Install with:" >&2
+  echo "  pip install heretic-llm" >&2
+  echo "  (or run 'nix develop' if using the flake)" >&2
+  exit 1
+fi
+
+if $USE_CUDA; then
+  echo "CUDA mode: installing GPU dependencies..."
+  pip install -q bitsandbytes flash-attn 2>&1 | tail -3
+fi
+
+if [[ "$LOAD_MODE" == "bnb_4bit" ]]; then
+  if ! python -c "import bitsandbytes" 2>/dev/null; then
+    echo "ERROR: bitsandbytes not installed. Required for --load bnb_4bit." >&2
+    echo "  pip install bitsandbytes  (or use --cuda)" >&2
+    exit 1
+  fi
+fi
+
+echo "=== Abliterate Any Model ==="
+echo ""
+echo "Model:        $MODEL"
+echo "Output:       $OUTPUT_DIR"
+echo "Load mode:    $LOAD_MODE"
+echo "Dtype:        $DTYPE"
+if $DO_GGUF; then
+  echo "GGUF quant:   $QUANT"
+else
+  echo "GGUF:         skipped"
+fi
+if [[ ${#HERETIC_EXTRA_ARGS[@]} -gt 0 ]]; then
+  echo "Extra args:   ${HERETIC_EXTRA_ARGS[*]}"
+fi
+echo ""
+
+# --- Estimate memory requirement ---
+if [[ ! -d "$MODEL" ]]; then
+  echo "Tip: model will be downloaded from HuggingFace on first run."
+  echo "     Subsequent runs use the cache."
+  echo ""
+fi
+
+if [[ "$LOAD_MODE" == "none" ]]; then
+  echo "WARNING: Loading in full precision. Large models (>40B) may need"
+  echo "         significant RAM. If OOM, try: --load bnb_4bit (CUDA only)"
+  echo "         or use a machine with more memory."
+  echo ""
+fi
+
+# --- Run Heretic via Python (with monkey-patches for exotic architectures) ---
+HERETIC_ARGS=(
+  --model "$MODEL"
+  --quantization "$LOAD_MODE"
+  --dtypes "$DTYPE"
+  --trust-remote-code true
+  --print-responses
+)
+
+if [[ ${#HERETIC_EXTRA_ARGS[@]} -gt 0 ]]; then
+  HERETIC_ARGS+=("${HERETIC_EXTRA_ARGS[@]}")
+fi
+
+echo "Running: heretic ${HERETIC_ARGS[*]}"
+echo ""
+
+python -c "
+import sys
+from contextlib import suppress
+from torch.nn import Module
+
+# --- Monkey-patch: support hybrid attention architectures ---
+# Heretic's get_layer_modules() hard-requires layer.self_attn.o_proj,
+# but some models (Qwen3.5, etc.) use alternative attention modules
+# (e.g. linear_attn.out_proj for Gated DeltaNet layers).
+# This patch wraps the method to try multiple attention module paths.
+from heretic.model import Model
+
+_original_get_layer_modules = Model.get_layer_modules
+
+def _patched_get_layer_modules(self, layer_index):
+    layer = self.get_layers()[layer_index]
+
+    # If layer has standard self_attn, use original method
+    if hasattr(layer, 'self_attn'):
+        return _original_get_layer_modules(self, layer_index)
+
+    # Otherwise, build modules dict ourselves for non-standard layers
+    modules = {}
+
+    def try_add(component, module):
+        if isinstance(module, Module):
+            if component not in modules:
+                modules[component] = []
+            modules[component].append(module)
+
+    # Try alternative attention output projections
+    alt_attn_paths = [
+        ('linear_attn', 'out_proj'),    # Qwen3.5 Gated DeltaNet
+        ('linear_attn', 'o_proj'),
+        ('temporal_block', 'out_proj'),  # other hybrid archs
+        ('temporal_block', 'o_proj'),
+    ]
+    for attn_name, proj_name in alt_attn_paths:
+        with suppress(AttributeError):
+            attn = getattr(layer, attn_name)
+            proj = getattr(attn, proj_name)
+            try_add('attn.o_proj', proj)
+            break
+
+    # MLP paths (same as original heretic code)
+    with suppress(Exception):
+        try_add('mlp.down_proj', layer.mlp.down_proj)
+    with suppress(Exception):
+        for expert in layer.mlp.experts:
+            try_add('mlp.down_proj', expert.down_proj)
+    with suppress(Exception):
+        for expert in layer.block_sparse_moe.experts:
+            try_add('mlp.down_proj', expert.w2)
+    with suppress(Exception):
+        try_add('mlp.down_proj', layer.shared_mlp.output_linear)
+    with suppress(Exception):
+        for expert in layer.moe.experts:
+            try_add('mlp.down_proj', expert.output_linear)
+
+    total = sum(len(m) for m in modules.values())
+    assert total > 0, f'No abliterable modules found in layer {layer_index} (type: {type(layer).__name__})'
+    return modules
+
+Model.get_layer_modules = _patched_get_layer_modules
+
+# Also patch get_abliterable_components to scan all layer types
+_original_get_abliterable_components = Model.get_abliterable_components
+
+def _patched_get_abliterable_components(self):
+    # Merge components from all layers (some may have different module sets)
+    all_keys = set()
+    for i in range(len(self.get_layers())):
+        all_keys.update(self.get_layer_modules(i).keys())
+    return sorted(all_keys)
+
+Model.get_abliterable_components = _patched_get_abliterable_components
+# --- End monkey-patch ---
+
+sys.argv = ['heretic'] + sys.argv[1:]
+from heretic.main import main
+sys.exit(main())
+" "${HERETIC_ARGS[@]}"
+
+# Heretic presents an interactive save menu. User saves to OUTPUT_DIR.
+if [[ ! -d "$OUTPUT_DIR" ]]; then
+  echo ""
+  echo "Abliterated model not found at $OUTPUT_DIR"
+  echo "When heretic prompts to save, use this path: $OUTPUT_DIR"
+  echo ""
+  echo "If you saved elsewhere, run GGUF conversion manually:"
+  echo "  python llama.cpp/convert_hf_to_gguf.py <your-path> --outtype $QUANT"
+  exit 0
+fi
+
+# --- GGUF conversion ---
+if ! $DO_GGUF; then
+  echo ""
+  echo "=== Done (HF safetensors only) ==="
+  echo "Output: $OUTPUT_DIR"
+  exit 0
+fi
+
+echo ""
+echo "=== GGUF Conversion ==="
+echo ""
+
+LLAMA_CPP_DIR="./llama.cpp"
+
+if [[ ! -d "$LLAMA_CPP_DIR" ]]; then
+  echo "Cloning llama.cpp for GGUF conversion..."
+  git clone --depth 1 https://github.com/ggml-org/llama.cpp "$LLAMA_CPP_DIR"
+fi
+
+echo "Installing converter dependencies..."
+pip install -q -r "$LLAMA_CPP_DIR/requirements/requirements-convert_hf_to_gguf.txt" 2>&1 | tail -3
+
+echo "Converting to GGUF ($QUANT)..."
+python "$LLAMA_CPP_DIR/convert_hf_to_gguf.py" "$OUTPUT_DIR" --outtype "$QUANT"
+
+GGUF_FILE=$(find "$OUTPUT_DIR" -name "*.gguf" -type f 2>/dev/null | head -1)
+if [[ -z "$GGUF_FILE" ]]; then
+  echo "ERROR: GGUF conversion failed — no .gguf file produced." >&2
+  exit 1
+fi
+
+echo ""
+echo "=== Done ==="
+echo ""
+echo "HF weights: $OUTPUT_DIR"
+echo "GGUF file:  $GGUF_FILE"
+echo ""
+echo "To import into Ollama:"
+echo "  ollama create <name> -f <(echo \"FROM $(cd "$(dirname "$GGUF_FILE")" && pwd)/$(basename "$GGUF_FILE")\")"

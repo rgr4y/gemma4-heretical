@@ -5,7 +5,7 @@
 
 set -u
 
-PROJECT_DIR="/Users/pmarreck/Documents-CloudManaged/gemma4-heretical"
+PROJECT_DIR="/Users/rob/workspace/gemma4-heretical"
 MODEL_DIR="${PROJECT_DIR}/gemma4-heretical-mlx-8bit"
 VENV_DIR="${PROJECT_DIR}/.venv"
 PORT="${MLX_SERVER_PORT:-8080}"
