@@ -79,7 +79,7 @@ fi
 
 if $USE_CUDA; then
   echo "CUDA mode: installing GPU dependencies..."
-  pip install -q bitsandbytes flash-attn 2>&1 | tail -3
+  pip install --break-system-packages -q bitsandbytes flash-attn 2>&1 | tail -3
 fi
 
 if [[ "$LOAD_MODE" == "bnb_4bit" ]]; then
@@ -252,7 +252,7 @@ if [[ ! -d "$LLAMA_CPP_DIR" ]]; then
 fi
 
 echo "Installing converter dependencies..."
-pip install -q -r "$LLAMA_CPP_DIR/requirements/requirements-convert_hf_to_gguf.txt" 2>&1 | tail -3
+pip install --break-system-packages -q -r "$LLAMA_CPP_DIR/requirements/requirements-convert_hf_to_gguf.txt" 2>&1 | tail -3
 
 echo "Converting to GGUF ($QUANT)..."
 python "$LLAMA_CPP_DIR/convert_hf_to_gguf.py" "$OUTPUT_DIR" --outtype "$QUANT"

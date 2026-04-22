@@ -35,13 +35,13 @@ echo ""
 
 # --- Install dependencies ---
 echo "Installing heretic-llm + dependencies..."
-pip install -q heretic-llm 2>&1 | tail -3
+pip install --break-system-packages -q heretic-llm 2>&1 | tail -3
 
 echo "Upgrading transformers for Qwen3.5/newer architectures..."
-pip install -q "transformers>=5.0" "huggingface-hub>=1.0" filelock 2>&1 | tail -3
+pip install --break-system-packages -q "transformers>=5.0" "huggingface-hub>=1.0" filelock 2>&1 | tail -3
 
 echo "Installing CUDA acceleration packages..."
-pip install -q bitsandbytes flash-attn 2>&1 | tail -3
+pip install --break-system-packages -q bitsandbytes flash-attn 2>&1 | tail -3
 
 echo ""
 
