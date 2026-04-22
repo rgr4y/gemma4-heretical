@@ -166,7 +166,9 @@ def _patched_get_layer_modules(self, layer_index):
                 modules[component] = []
             modules[component].append(module)
 
-    # Try alternative attention output projections
+    # Try alternative attention output projections.
+    # Component name must use actual attribute name (e.g. 'out_proj')
+    # so PEFT's target_modules can find and LoRA-wrap the module.
     alt_attn_paths = [
         ('linear_attn', 'out_proj'),    # Qwen3.5 Gated DeltaNet
         ('linear_attn', 'o_proj'),
@@ -177,7 +179,7 @@ def _patched_get_layer_modules(self, layer_index):
         with suppress(AttributeError):
             attn = getattr(layer, attn_name)
             proj = getattr(attn, proj_name)
-            try_add('attn.o_proj', proj)
+            try_add(f'attn.{proj_name}', proj)
             break
 
     # MLP paths (same as original heretic code)
